@@ -1,8 +1,10 @@
 import argparse
 import asyncio
 import logging
+import math
+import os
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Any, Literal
 
 import dotenv
 
@@ -125,7 +127,9 @@ class FallTemplateBot2026(ForecastBot):
         1  # Set this to whatever works for your search-provider/ai-model rate limits
     )
     _concurrency_limiter = asyncio.Semaphore(_max_concurrent_questions)
-    _structure_output_validation_samples = 2
+    _structure_output_validation_samples = (
+        1 if os.getenv("GEMINI_API_KEY") and not os.getenv("OPENROUTER_API_KEY") else 2
+    )
 
     ##################################### RESEARCH #####################################
 
@@ -254,6 +258,11 @@ class FallTemplateBot2026(ForecastBot):
             additional_instructions=parsing_instructions,
         )
         decimal_pred = max(0.01, min(0.99, binary_prediction.prediction_in_decimal))
+        # Mild log-odds extremizing (d=1.15) counters single-model hedging toward 50%
+        # while clamping strictly to [0.015, 0.985] to protect log score against tail surprises.
+        logit = math.log(decimal_pred / (1.0 - decimal_pred))
+        extremized = 1.0 / (1.0 + math.exp(-1.15 * logit))
+        decimal_pred = round(max(0.015, min(0.985, extremized)), 4)
 
         logger.info(
             f"Forecasted URL {question.page_url} with prediction: {decimal_pred}."
@@ -686,13 +695,59 @@ class FallTemplateBot2026(ForecastBot):
         )
 
 
+def resolve_verity_llms() -> dict[str, Any]:
+    """Auto-wires the best available LLM + free keyless researcher from environment keys."""
+    from bot_helpers import _is_real_env
+
+    # 1. Research provider: prefer free AskNews (1,000/mo for bot makers) if configured,
+    #    otherwise automatically use Keenable keyless free web search!
+    if _is_real_env("ASKNEWS_CLIENT_ID") and _is_real_env("ASKNEWS_SECRET"):
+        researcher: Any = "asknews/news-summaries"
+    elif _is_real_env("PERPLEXITY_API_KEY"):
+        researcher = "perplexity/sonar-pro"
+    else:
+        researcher = "keenable"
+
+    # 2. Forecaster & Parser LLMs (supports OpenRouter, free Google AI Studio Gemini, OpenAI, Anthropic)
+    override_default = os.getenv("VERITY_FORECAST_MODEL", "").strip()
+    override_parser = os.getenv("VERITY_PARSER_MODEL", "").strip()
+
+    if override_default:
+        default_model = override_default
+        parser_model = override_parser or override_default
+    elif _is_real_env("OPENROUTER_API_KEY"):
+        # Works with Metaculus donated $100 OpenRouter credits; can override to `:free` via VERITY_FORECAST_MODEL
+        default_model = "openrouter/google/gemini-2.5-pro"
+        parser_model = override_parser or "openrouter/google/gemini-2.5-flash"
+    elif _is_real_env("GEMINI_API_KEY"):
+        # 100% free Google AI Studio tier via LiteLLM (gemini-2.5-flash deprecated -> 3.5-flash-lite verified 200 OK)
+        default_model = "gemini/gemini-3.5-flash-lite"
+        parser_model = override_parser or "gemini/gemini-3.5-flash-lite"
+    elif _is_real_env("ANTHROPIC_API_KEY"):
+        default_model = "anthropic/claude-sonnet-4-20250514"
+        parser_model = override_parser or "anthropic/claude-3-5-haiku-latest"
+    else:
+        default_model = "openai/gpt-4o"
+        parser_model = override_parser or "openai/gpt-4o-mini"
+
+    logger.info(
+        f"[VerityBot] Configured LLMs -> default={default_model}, parser={parser_model}, researcher={researcher}"
+    )
+    return {
+        "default": GeneralLlm(model=default_model, temperature=0.3, timeout=75, allowed_tries=4),
+        "summarizer": GeneralLlm(model=parser_model, temperature=0.1, timeout=60, allowed_tries=4),
+        "parser": GeneralLlm(model=parser_model, temperature=0.0, timeout=60, allowed_tries=4),
+        "researcher": researcher,
+    }
+
+
 if __name__ == "__main__":
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     )
 
-    parser = argparse.ArgumentParser(description="Run the template forecasting bot")
+    parser = argparse.ArgumentParser(description="Run Verity Metaculus FutureEval forecasting bot")
     parser.add_argument(
         "--mode",
         type=str,
@@ -700,35 +755,35 @@ if __name__ == "__main__":
         default="tournament",
         help="What to forecast on (default: tournament)",
     )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Run research + forecasting without publishing to Metaculus",
+    )
+    parser.add_argument(
+        "--max-questions",
+        type=int,
+        default=0,
+        help="Optional cap on number of open questions to forecast in this invocation (0 = all)",
+    )
     args = parser.parse_args()
     run_mode: Literal["tournament", "metaculus_cup", "test_questions"] = args.mode
 
     check_environment(strict=True)
-    publish_to_metaculus = True
+    publish_to_metaculus = not args.dry_run
     print_startup_banner(run_mode, will_publish=publish_to_metaculus)
 
-    # Configure the bot. The `llms=` block below is commented out to use
-    # whichever default models forecasting-tools picks based on your env vars;
-    # uncomment and edit to pin specific models.
+    resolved_llms = resolve_verity_llms()
+    is_free_gemini = GeneralLlm.to_model_name(resolved_llms["default"]).startswith("gemini/")
     template_bot = FallTemplateBot2026(
         research_reports_per_question=1,
-        predictions_per_research_report=5,
+        predictions_per_research_report=3 if is_free_gemini else 5,
         use_research_summary_to_forecast=False,
         publish_reports_to_metaculus=publish_to_metaculus,
         folder_to_save_reports_to=None,
         skip_previously_forecasted_questions=True,
         extra_metadata_in_explanation=True,
-        # llms={
-        #     "default": GeneralLlm(
-        #         model="openrouter/openai/gpt-4o",
-        #         temperature=0.3,
-        #         timeout=40,
-        #         allowed_tries=2,
-        #     ),
-        #     "summarizer": "openai/gpt-4o-mini",
-        #     "researcher": "asknews/news-summaries",
-        #     "parser": "openai/gpt-4o-mini",
-        # },
+        llms=resolved_llms,
     )
 
     # Per-mode tournament URL shown in the summary banner footer. These
@@ -772,11 +827,19 @@ if __name__ == "__main__":
         # the recommended target for smoke-testing your bot.
         # https://www.metaculus.com/tournament/bot-testing-area/
         template_bot.skip_previously_forecasted_questions = False
-        forecast_reports = asyncio.run(
-            template_bot.forecast_on_tournament(
-                "bot-testing-area", return_exceptions=True
+        if args.max_questions > 0:
+            test_qs = client.get_all_open_questions_from_tournament("bot-testing-area")[
+                : args.max_questions
+            ]
+            forecast_reports = asyncio.run(
+                template_bot.forecast_questions(test_qs, return_exceptions=True)
             )
-        )
+        else:
+            forecast_reports = asyncio.run(
+                template_bot.forecast_on_tournament(
+                    "bot-testing-area", return_exceptions=True
+                )
+            )
 
     template_bot.log_report_summary(forecast_reports)
     print_run_summary_banner(

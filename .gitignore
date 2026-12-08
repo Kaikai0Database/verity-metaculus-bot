@@ -174,3 +174,8 @@ cython_debug/
 
 # Local scratch/temp scripts
 temp/
+
+.env
+.env.local
+FORM_ANSWERS_SPRING2027.md
+deploy_github_actions.ps1
