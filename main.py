@@ -38,6 +38,7 @@ from forecasting_tools import (
     BinaryPrediction,
     PredictedOptionList,
     ReasonedPrediction,
+    RefreshingBucketRateLimiter,
     SmartSearcher,
     clean_indents,
     structure_output,
@@ -695,6 +696,31 @@ class FallTemplateBot2026(ForecastBot):
         )
 
 
+# Google AI Studio's free tier allows 15 requests/min per model and project. The
+# local scheduler may start a tournament run while a Cup run is going, so stay
+# well under it: (requests per minute, burst).
+FREE_TIER_PACING = (10, 2)
+
+
+class FreeTierGeneralLlm(GeneralLlm):
+    """GeneralLlm that queues every request, retries included, on one shared bucket.
+
+    ForecastBot fans out summaries, forecasts and parses for all questions at once;
+    on the free tier that ran into 429s and failed 17 of 26 Metaculus Cup questions.
+    """
+
+    _limiter: RefreshingBucketRateLimiter | None = None
+
+    async def _mockable_direct_call_to_model(self, prompt):
+        if FreeTierGeneralLlm._limiter is None:
+            requests_per_minute, burst = FREE_TIER_PACING
+            FreeTierGeneralLlm._limiter = RefreshingBucketRateLimiter(
+                capacity=burst, refresh_rate=requests_per_minute / 60
+            )
+        await FreeTierGeneralLlm._limiter.wait_till_able_to_acquire_resources(1)
+        return await super()._mockable_direct_call_to_model(prompt)
+
+
 def resolve_verity_llms() -> dict[str, Any]:
     """Auto-wires the best available LLM + free keyless researcher from environment keys."""
     from bot_helpers import _is_real_env
@@ -733,10 +759,15 @@ def resolve_verity_llms() -> dict[str, Any]:
     logger.info(
         f"[VerityBot] Configured LLMs -> default={default_model}, parser={parser_model}, researcher={researcher}"
     )
+
+    def llm(model: str, **kwargs: Any) -> GeneralLlm:
+        llm_class = FreeTierGeneralLlm if model.startswith("gemini/") else GeneralLlm
+        return llm_class(model=model, allowed_tries=4, **kwargs)
+
     return {
-        "default": GeneralLlm(model=default_model, temperature=0.3, timeout=75, allowed_tries=4),
-        "summarizer": GeneralLlm(model=parser_model, temperature=0.1, timeout=60, allowed_tries=4),
-        "parser": GeneralLlm(model=parser_model, temperature=0.0, timeout=60, allowed_tries=4),
+        "default": llm(default_model, temperature=0.3, timeout=75),
+        "summarizer": llm(parser_model, temperature=0.1, timeout=60),
+        "parser": llm(parser_model, temperature=0.0, timeout=60),
         "researcher": researcher,
     }
 
